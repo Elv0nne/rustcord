@@ -900,9 +900,12 @@ impl RustCord {
                 egui::Image::new(deco).paint_at(ui, av.expand(3.2));
             }
             // LIVE pill on the right; the text stops before it.
-            let live_w = ui.painter().layout_no_wrap("LIVE".into(), strong(12.0), Color32::WHITE).size().x + 10.0;
-            let live_x = section.right() - 16.0 - live_w;
-            crate::golive::paint_live(ui.painter(), pos2(live_x, av.center().y), 12.0);
+            let live_g = ui.painter().layout_no_wrap("LIVE".into(), strong(11.0), Color32::WHITE);
+            let live_w = live_g.size().x + 14.0;
+            let live_r = Rect::from_center_size(pos2(section.right() - 16.0 - live_w / 2.0, av.center().y), vec2(live_w, 16.0));
+            ui.painter().rect_filled(live_r, 8.0, t.danger);
+            ui.painter().galley(live_r.center() - live_g.size() / 2.0, live_g, Color32::WHITE);
+            let live_x = live_r.left();
             let p = ui.painter_at(Rect::from_min_max(section.min, pos2(live_x - 8.0, section.top() + STREAM_HEAD_H)));
             let x = av.right() + 12.0;
             super::paint_text_emoji(ui, &p, pos2(x, section.top() + 22.0), &name, strong(16.0), t.header_primary);
