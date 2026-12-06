@@ -175,8 +175,8 @@ struct Flags {
     recycle: Option<Receiver<Vec<u8>>>,
     stop: Arc<AtomicBool>,
     pending: Arc<AtomicBool>,
-    next_frame: Instant,
-    interval: Duration,
+    /// Which pictures to keep for the chosen frame rate.
+    pacer: super::Pacer,
     /// Thumbnails stop after their first frame.
     once: bool,
     /// Draws the mouse pointer into frames, where Windows does not.
@@ -202,13 +202,12 @@ impl GraphicsCaptureApiHandler for Handler {
             control.stop();
             return Ok(());
         }
-        let now = Instant::now();
-        if now + Duration::from_millis(2) < self.0.next_frame
-            || self.0.pending.swap(true, Ordering::AcqRel)
-        {
+        // The encoder is still busy with the last picture: leave the schedule alone, so
+        // the next picture is taken as soon as it is free.
+        if self.0.pending.load(Ordering::Acquire) || !self.0.pacer.admit(Instant::now()) {
             return Ok(());
         }
-        self.0.next_frame = (self.0.next_frame + self.0.interval).max(now + self.0.interval / 2);
+        self.0.pending.store(true, Ordering::Release);
         let (width, height) = (frame.width(), frame.height());
         let Some(row_bytes) = (width as usize).checked_mul(4) else {
             self.0.stop.store(true, Ordering::Release);
@@ -333,8 +332,7 @@ impl Capture {
             recycle: Some(recycle),
             stop,
             pending,
-            next_frame: Instant::now(),
-            interval: Duration::from_secs_f64(1.0 / f64::from(settings.fps)),
+            pacer: super::Pacer::for_fps(settings.fps, Instant::now()),
             once: false,
             pointer: None,
         };
@@ -450,8 +448,7 @@ pub(crate) fn thumbnail(id: SourceId) -> Option<RawFrame> {
         recycle: None,
         stop: stop.clone(),
         pending: Arc::new(AtomicBool::new(false)),
-        next_frame: Instant::now(),
-        interval: Duration::from_millis(1),
+        pacer: super::Pacer::new(Duration::from_millis(1), Instant::now()),
         once: true,
         pointer: None,
     };
