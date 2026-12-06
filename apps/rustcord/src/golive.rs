@@ -122,6 +122,8 @@ pub struct SharePicker {
     windows_tab: bool,
     selected: Option<String>,
     quality: voice::StreamQuality,
+    /// What this account and this call's server allow.
+    caps: QualityCaps,
     audio: bool,
     opened: u64,
 }
@@ -193,21 +195,25 @@ impl RustCord {
                 }
             }
         });
+        let caps = self.stream_caps(self.voice.as_ref().and_then(|v| v.guild));
         self.share_picker = Some(SharePicker {
             sources: None,
             rx,
             thumbs: HashMap::new(),
             windows_tab: false,
             selected: None,
-            // Discord's defaults: 1080p60 with Nitro, 720p30 without.
-            quality: if self.store.me.as_ref().and_then(|u| u.premium_type).is_some_and(|p| p > 0) {
-                voice::StreamQuality { max_height: 1080, fps: 60 }
-            } else {
-                voice::StreamQuality { max_height: 720, fps: 30 }
-            },
+            quality: caps.default_quality(),
+            caps,
             audio: true,
             opened: self.ctx.cumulative_pass_nr(),
         });
+    }
+
+    /// What this account may stream in a call of this server (`None`: a DM call).
+    fn stream_caps(&self, guild: Option<Id>) -> QualityCaps {
+        let premium = self.store.me.as_ref().and_then(|u| u.premium_type);
+        let boost = guild.and_then(|g| self.store.guilds.get(&g)).and_then(|g| g.guild.premium_tier);
+        QualityCaps::new(premium, boost)
     }
 
     /// Op 18: ask Discord for a stream in the call we're in.
@@ -218,6 +224,11 @@ impl RustCord {
             return;
         };
         let key = stream_key(guild, channel, me);
+        let allowed = self.stream_caps(guild).clamp(quality);
+        if allowed != quality {
+            log::info!("go live: {quality:?} is more than this account or server allows, using {allowed:?}");
+        }
+        let quality = allowed;
         log::info!("go live: requesting {key}");
         self.backend.send(Command::StreamCreate { guild, channel });
         self.go_live = Some(GoLive {
@@ -972,31 +983,49 @@ impl RustCord {
                     ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0_f32, t.border_subtle));
                     ui.add_space(14.0);
                     // Quality and audio.
-                    let chip = |ui: &mut Ui, label: &str, on: bool| -> bool {
+                    // A choice this account (or this server) can't use stays visible but is
+                    // locked, with what it needs, like Discord's; clicking it does nothing.
+                    let chip = |ui: &mut Ui, label: &str, on: bool, locked: Option<&str>| -> bool {
                         let g = ui.painter().layout_no_wrap(label.into(), FontId::new(13.0, egui::FontFamily::Name(crate::style::BOLD.into())), Color32::PLACEHOLDER);
-                        let (r, resp) = ui.allocate_exact_size(g.size() + vec2(22.0, 12.0), Sense::click());
+                        let lock_w = if locked.is_some() { 16.0 } else { 0.0 };
+                        let (r, resp) = ui.allocate_exact_size(g.size() + vec2(22.0 + lock_w, 12.0), Sense::click());
+                        if let Some(why) = locked {
+                            ui.painter().rect(r, 16.0, overlay(0.04), Stroke::NONE);
+                            ui.painter().galley(r.min + vec2(11.0, 6.0), g, t.text_muted.gamma_multiply(0.7));
+                            ui.painter().text(pos2(r.right() - 13.0, r.center().y), Align2::CENTER_CENTER, crate::style::icon::LOCK, icon_font(11.0), t.text_muted.gamma_multiply(0.7));
+                            resp.on_hover_cursor(CursorIcon::NotAllowed).on_hover_text(why);
+                            return false;
+                        }
                         ui.painter().rect(r, 16.0, if on { t.accent } else { overlay(if resp.hovered() { 0.16 } else { 0.08 }) }, Stroke::NONE);
                         ui.painter().galley(r.min + vec2(11.0, 6.0), g, if on { Color32::WHITE } else { t.text_normal });
                         resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
                     };
+                    // The call (and so the boost level) can change while the picker is open.
+                    pk.quality = pk.caps.clamp(pk.quality);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         ui.label(RichText::new("RESOLUTION").size(11.5).strong().color(t.header_secondary));
                         ui.add_space(6.0);
                         for (h, label) in [(720u32, "720p"), (1080, "1080p"), (1440, "1440p"), (0, "Source")] {
-                            if chip(ui, label, pk.quality.max_height == h) {
-                                pk.quality.max_height = h;
+                            let locked = (!pk.caps.allows_height(h)).then(|| QualityCaps::height_hint(h));
+                            if chip(ui, label, pk.quality.max_height == h, locked) {
+                                pk.quality = pk.caps.with_height(pk.quality, h);
                             }
                         }
                         ui.add_space(18.0);
                         ui.label(RichText::new("FRAME RATE").size(11.5).strong().color(t.header_secondary));
                         ui.add_space(6.0);
                         for fps in [15u32, 30, 60] {
-                            if chip(ui, &format!("{fps} FPS"), pk.quality.fps == fps) {
-                                pk.quality.fps = fps;
+                            let locked = (!pk.caps.allows_fps(fps)).then_some("Needs Nitro Basic, Nitro or a Level 1 server boost");
+                            if chip(ui, &format!("{fps} FPS"), pk.quality.fps == fps, locked) {
+                                pk.quality = pk.caps.with_fps(pk.quality, fps);
                             }
                         }
                     });
+                    if let Some(limit) = pk.caps.limit_at_60() {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(format!("At 60 FPS the most you can share is {limit}p.")).size(12.0).color(t.text_muted));
+                    }
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         crate::ui::toggle_switch(ui, &mut pk.audio, &t);
@@ -1035,6 +1064,133 @@ impl RustCord {
     }
 }
 
+/// The tallest picture of the standard heights (`SOURCE` = no limit).
+const SOURCE: u32 = u32::MAX;
+/// The resolutions the picker offers, lowest first (0 is "Source").
+const HEIGHTS: [u32; 4] = [720, 1080, 1440, 0];
+
+/// What a Go Live stream may be, by Discord's rules (Discord Account Caps, Server Caps and
+/// More): no Nitro 720p at 30 fps; Nitro Basic 720p at 60 or 1080p at 30; Nitro up to the
+/// source at 60; a server boosted to level 1 720p at 60, to level 2 or 3 1080p at 60.
+/// The account and the server each give a limit and the better one counts. Asking for
+/// more than this is not an option Discord honours: the stream comes out at its own
+/// default instead of the picture the picker said.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QualityCaps {
+    /// Tallest picture at 15 or 30 fps.
+    up_to_30: u32,
+    /// Tallest picture at 60 fps (0: 60 fps is not allowed).
+    at_60: u32,
+}
+
+impl QualityCaps {
+    /// `premium_type`: 1 Nitro Classic, 2 Nitro, 3 Nitro Basic. `boost_tier` is the voice
+    /// channel's server (none in a DM call).
+    pub fn new(premium_type: Option<u8>, boost_tier: Option<u8>) -> Self {
+        let (mut up_to_30, mut at_60) = (720, 0);
+        match boost_tier {
+            Some(1) => at_60 = at_60.max(720),
+            Some(tier) if tier >= 2 => {
+                up_to_30 = up_to_30.max(1080);
+                at_60 = at_60.max(1080);
+            }
+            _ => {}
+        }
+        match premium_type {
+            Some(1) => {
+                up_to_30 = up_to_30.max(1080);
+                at_60 = at_60.max(1080);
+            }
+            Some(2) => {
+                up_to_30 = SOURCE;
+                at_60 = SOURCE;
+            }
+            Some(3) => {
+                up_to_30 = up_to_30.max(1080);
+                at_60 = at_60.max(720);
+            }
+            _ => {}
+        }
+        Self { up_to_30, at_60 }
+    }
+
+    fn cap_at(self, fps: u32) -> u32 {
+        if fps > 30 { self.at_60 } else { self.up_to_30 }
+    }
+
+    /// Whether this resolution and frame rate go together (`height` 0 is Source).
+    pub fn allows(self, height: u32, fps: u32) -> bool {
+        (if height == 0 { SOURCE } else { height }) <= self.cap_at(fps)
+    }
+
+    /// Whether the resolution can be chosen at all (at a lower frame rate if need be).
+    pub fn allows_height(self, height: u32) -> bool {
+        self.allows(height, 30)
+    }
+
+    /// Whether the frame rate can be chosen at all (at a lower resolution if need be).
+    pub fn allows_fps(self, fps: u32) -> bool {
+        self.cap_at(fps) >= 720
+    }
+
+    /// The tallest offered resolution at this frame rate.
+    fn best_height(self, fps: u32) -> u32 {
+        HEIGHTS.into_iter().rev().find(|h| self.allows(*h, fps)).unwrap_or(720)
+    }
+
+    /// Picking a resolution lowers the frame rate when the two don't go together.
+    pub fn with_height(self, mut quality: voice::StreamQuality, height: u32) -> voice::StreamQuality {
+        quality.max_height = height;
+        if !self.allows(height, quality.fps) {
+            quality.fps = 30;
+        }
+        quality
+    }
+
+    /// Picking a frame rate lowers the resolution when the two don't go together.
+    pub fn with_fps(self, mut quality: voice::StreamQuality, fps: u32) -> voice::StreamQuality {
+        quality.fps = fps;
+        if !self.allows(quality.max_height, fps) {
+            quality.max_height = self.best_height(fps);
+        }
+        quality
+    }
+
+    /// Anything that isn't allowed, brought down to what is.
+    pub fn clamp(self, mut quality: voice::StreamQuality) -> voice::StreamQuality {
+        if !self.allows_fps(quality.fps) {
+            quality.fps = 30;
+        }
+        if !self.allows(quality.max_height, quality.fps) {
+            quality.max_height = self.best_height(quality.fps);
+        }
+        quality
+    }
+
+    /// Discord's pre-selected quality: 1080p at 60 where that is allowed, else 720p at 30.
+    pub fn default_quality(self) -> voice::StreamQuality {
+        if self.allows(1080, 60) {
+            voice::StreamQuality { max_height: 1080, fps: 60 }
+        } else {
+            voice::StreamQuality { max_height: 720, fps: 30 }
+        }
+    }
+
+    /// Why a resolution is locked (for its tooltip).
+    pub fn height_hint(height: u32) -> &'static str {
+        if height == 0 || height > 1080 {
+            "Needs Discord Nitro"
+        } else {
+            "Needs Nitro Basic, Nitro or a Level 2 server boost"
+        }
+    }
+
+    /// The tallest resolution at 60 fps when that is lower than at 30 (as with Nitro Basic).
+    pub fn limit_at_60(self) -> Option<u32> {
+        (self.at_60 >= 720 && self.at_60 < self.up_to_30).then_some(self.at_60)
+    }
+}
+
 /// The "p" number Discord's badge shows for a picture: the standard tier (360, 480, 720,
 /// 1080, 1440, 2160) its height is within 5 % of, so a 1920x1072 cropped window or a
 /// decoder's 1088-row surface still reads as "1080p"; other heights show as they are.
@@ -1057,6 +1213,71 @@ fn ids(v: &Value) -> Vec<Id> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn q(max_height: u32, fps: u32) -> voice::StreamQuality {
+        voice::StreamQuality { max_height, fps }
+    }
+
+    #[test]
+    fn quality_follows_discords_plans() {
+        // No Nitro, server without boosts (or a DM call): 720p at 30, nothing more.
+        let free = QualityCaps::new(None, None);
+        assert!(free.allows(720, 30) && free.allows(720, 15));
+        assert!(!free.allows(720, 60) && !free.allows(1080, 30) && !free.allows_fps(60) && !free.allows_height(1080));
+        assert_eq!(free.default_quality(), q(720, 30));
+        assert_eq!(QualityCaps::new(Some(0), Some(0)), free);
+        // Boost level 1 gives 60 fps at 720p; level 2 and 3 give 1080p at 60.
+        let level1 = QualityCaps::new(None, Some(1));
+        assert!(level1.allows(720, 60) && !level1.allows(1080, 30) && !level1.allows(1080, 60));
+        assert_eq!(level1.default_quality(), q(720, 30));
+        for tier in [2, 3] {
+            let boosted = QualityCaps::new(None, Some(tier));
+            assert!(boosted.allows(1080, 60) && boosted.allows(1080, 30));
+            assert!(!boosted.allows(1440, 30) && !boosted.allows(0, 30) && !boosted.allows_height(0));
+            assert_eq!(boosted.default_quality(), q(1080, 60));
+        }
+        // Nitro Basic: 720p at 60 or 1080p at 30, not 1080p at 60 (so it isn't the default).
+        let basic = QualityCaps::new(Some(3), None);
+        assert!(basic.allows(720, 60) && basic.allows(1080, 30) && !basic.allows(1080, 60) && !basic.allows(1440, 30));
+        assert_eq!(basic.default_quality(), q(720, 30));
+        assert_eq!(basic.limit_at_60(), Some(720));
+        // Nitro: everything, Source at 60 included. The better of account and server counts.
+        let nitro = QualityCaps::new(Some(2), None);
+        assert!(nitro.allows(0, 60) && nitro.allows(1440, 60) && nitro.limit_at_60().is_none());
+        assert_eq!(nitro.default_quality(), q(1080, 60));
+        assert_eq!(QualityCaps::new(Some(3), Some(2)).default_quality(), q(1080, 60));
+        assert_eq!(QualityCaps::new(Some(1), None).default_quality(), q(1080, 60));
+    }
+
+    #[test]
+    fn picking_one_setting_adjusts_the_other() {
+        let basic = QualityCaps::new(Some(3), None);
+        assert_eq!(basic.with_fps(q(1080, 30), 60), q(720, 60), "60 fps takes 1080p down to 720p");
+        assert_eq!(basic.with_height(q(720, 60), 1080), q(1080, 30), "1080p takes 60 fps down to 30");
+        assert_eq!(basic.with_height(q(720, 15), 1080), q(1080, 15), "15 fps stays");
+        let level2 = QualityCaps::new(None, Some(2));
+        assert_eq!(level2.with_height(q(720, 60), 1080), q(1080, 60));
+        // A stale or hand-made choice is brought down to what is allowed.
+        let free = QualityCaps::new(None, None);
+        assert_eq!(free.clamp(q(0, 60)), q(720, 30));
+        assert_eq!(free.clamp(q(1440, 30)), q(720, 30));
+        assert_eq!(basic.clamp(q(0, 60)), q(720, 60));
+        assert_eq!(basic.clamp(q(1080, 60)), q(720, 60));
+        assert_eq!(QualityCaps::new(None, Some(1)).clamp(q(1080, 60)), q(720, 60));
+        assert_eq!(QualityCaps::new(Some(2), None).clamp(q(0, 60)), q(0, 60));
+        // Whatever the plan, every offered choice clamps to something allowed.
+        for premium in [None, Some(1), Some(2), Some(3)] {
+            for boost in [None, Some(0), Some(1), Some(2), Some(3)] {
+                let caps = QualityCaps::new(premium, boost);
+                for h in HEIGHTS {
+                    for fps in [15, 30, 60] {
+                        let fixed = caps.clamp(q(h, fps));
+                        assert!(caps.allows(fixed.max_height, fixed.fps), "{premium:?} {boost:?} {h} {fps}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn quality_badges_read_like_discords() {
