@@ -187,6 +187,92 @@ impl Settings {
     }
 }
 
+/// Chooses which captured pictures to encode so that a source that is faster than the
+/// chosen frame rate (a 144 Hz game at 60 fps), or merely jittery at that rate, still
+/// comes out at the chosen rate. Pictures are admitted on a fixed grid, one per frame
+/// interval; a picture may arrive early by a quarter of an interval (at least 2 ms)
+/// and still take its slot. The earlier fixed 2 ms allowance already followed small
+/// jitter (each admitted picture moves the grid half an interval ahead of it), but with
+/// capture jitter of about 6 ms or more at 60 fps it dropped pictures that were due:
+/// 57 fps instead of 60 in simulation, and worse as the jitter grew.
+#[cfg(any(test, target_os = "windows"))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Pacer {
+    interval: std::time::Duration,
+    early: std::time::Duration,
+    next: std::time::Instant,
+}
+#[cfg(any(test, target_os = "windows"))]
+impl Pacer {
+    pub fn new(interval: std::time::Duration, now: std::time::Instant) -> Self {
+        Self {
+            interval,
+            early: (interval / 4).max(std::time::Duration::from_millis(2)),
+            next: now,
+        }
+    }
+
+    pub fn for_fps(fps: u32, now: std::time::Instant) -> Self {
+        Self::new(std::time::Duration::from_secs_f64(1.0 / f64::from(fps.max(1))), now)
+    }
+
+    /// Whether a picture arriving at `now` takes the next slot. Falling behind (a stall)
+    /// restarts the grid from now instead of releasing a burst to catch up.
+    pub fn admit(&mut self, now: std::time::Instant) -> bool {
+        if now + self.early < self.next {
+            return false;
+        }
+        self.next = (self.next + self.interval).max(now + self.interval / 2);
+        true
+    }
+}
+
+/// Smooths the time stamped on encoded pictures. Receivers play a picture when its time
+/// comes, so stamping the moment encoding finished (which varies by several ms with the
+/// encoder and the capture) shows up as uneven motion at the viewer even when every
+/// picture arrives. Stamps advance by exactly one frame interval, follow the real arrival
+/// times slowly (an eighth of the difference per picture, so a source at 59.94 fps does
+/// not drift away) and jump to the real time after a stall or a change of rate. They
+/// always increase.
+#[cfg(any(test, target_os = "windows"))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Stamper {
+    interval: std::time::Duration,
+    last: Option<std::time::Instant>,
+}
+#[cfg(any(test, target_os = "windows"))]
+impl Stamper {
+    pub fn new(fps: u32) -> Self {
+        Self {
+            interval: std::time::Duration::from_secs_f64(1.0 / f64::from(fps.max(1))),
+            last: None,
+        }
+    }
+
+    pub fn stamp(&mut self, now: std::time::Instant) -> std::time::Instant {
+        let stamp = match self.last {
+            Some(last) => {
+                let expected = last + self.interval;
+                let (late, difference) = if now >= expected {
+                    (true, now - expected)
+                } else {
+                    (false, expected - now)
+                };
+                if difference > self.interval {
+                    now
+                } else if late {
+                    expected + difference / 8
+                } else {
+                    expected - difference / 8
+                }
+            }
+            None => now,
+        };
+        self.last = Some(stamp);
+        stamp
+    }
+}
+
 pub(crate) struct RawFrame {
     pub width: u32,
     pub height: u32,
@@ -439,7 +525,11 @@ fn encode_loop(
     };
     let mut encoding: Option<ScreenEncoder> = None;
     let mut first_frame_deadline = Some(Instant::now() + Duration::from_secs(15));
-    let mut next_frame = Instant::now();
+    // Screens are paced where they are captured (and see `Pacer` there); a camera, and a
+    // picture re-encoded for a keyframe request, are paced here.
+    let paced_by_capture = !matches!(settings.source, SourceId::Camera(_));
+    let mut pacer = Pacer::for_fps(settings.fps, Instant::now());
+    let mut stamper = Stamper::new(settings.fps);
     let mut latest_frame: Option<RawFrame> = None;
     let mut publisher = Publisher::new(preview.clone());
     let mut last_preview: Option<Instant> = None;
@@ -488,6 +578,7 @@ fn encode_loop(
                 result?;
             }
         }
+        let fresh = frame.is_some();
         let previous = latest_frame.take();
         let encode = retain_screen_frame(
             &mut latest_frame,
@@ -506,13 +597,11 @@ fn encode_loop(
         if !encode {
             continue;
         }
-        // Pace on an accumulating schedule with a little tolerance: capture timing jitter must
-        // not skip every other frame, and a stalled encoder resumes from now instead of bursting.
-        let interval = Duration::from_secs_f64(1.0 / f64::from(settings.fps));
-        if now + Duration::from_millis(2) < next_frame {
+        // A second pacer behind the capture's own would drop pictures where the two grids
+        // disagree by a few ms, so a fresh screen picture is taken as it comes.
+        if !(paced_by_capture && fresh) && !pacer.admit(now) {
             continue;
         }
-        next_frame = (next_frame + interval).max(now + interval / 2);
         // Drop before encoding while the transport is behind, so the encoder never references
         // a picture the receiver did not get.
         if send.capacity() == 0 {
@@ -549,7 +638,7 @@ fn encode_loop(
         }
         let frame = EncodedFrame {
             data,
-            timestamp: (origin.elapsed().as_micros() * 90 / 1000) as u32,
+            timestamp: (stamper.stamp(now).saturating_duration_since(origin).as_micros() * 90 / 1000) as u32,
             keyframe: is_keyframe,
         };
         if send.try_send(frame).is_err() {
@@ -891,6 +980,7 @@ pub(crate) fn downscale_bgra(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
     fn quality(max_height: u32, fps: u32) -> crate::StreamQuality {
         crate::StreamQuality { max_height, fps }
@@ -1390,6 +1480,149 @@ mod tests {
             assert_eq!(last.len(), reference.len());
             assert!(differing * 1000 < last.len(), "{differing} bytes differ");
         }
+    }
+
+    /// Arrival times of a source at `hz` whose pictures come up to `jitter_us` early or
+    /// late (a fixed pseudo-random sequence, so the test is repeatable).
+    fn arrivals(hz: f64, jitter_us: i64, seconds: f64) -> Vec<Duration> {
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut random = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let count = (hz * seconds) as usize;
+        (0..count)
+            .map(|k| {
+                let nominal = (k as f64 / hz * 1e6) as i64;
+                let jitter = if jitter_us == 0 { 0 } else { (random() % (2 * jitter_us as u64 + 1)) as i64 - jitter_us };
+                Duration::from_micros((nominal + jitter).max(0) as u64)
+            })
+            .collect()
+    }
+
+    /// What the capture did before: the next slot, with a fixed 2 ms allowance.
+    fn old_rule_admits(times: &[Duration], fps: u32) -> usize {
+        let base = Instant::now();
+        let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
+        let mut next = base;
+        let mut admitted = 0;
+        for at in times {
+            let now = base + *at;
+            if now + Duration::from_millis(2) < next {
+                continue;
+            }
+            next = (next + interval).max(now + interval / 2);
+            admitted += 1;
+        }
+        admitted
+    }
+
+    fn new_rule_admits(times: &[Duration], fps: u32) -> usize {
+        let base = Instant::now();
+        let mut pacer = Pacer::for_fps(fps, base);
+        times.iter().filter(|at| pacer.admit(base + **at)).count()
+    }
+
+    #[test]
+    fn pacer_keeps_a_jittery_source_at_the_chosen_rate() {
+        // Small jitter was never a problem: both rules keep every picture.
+        let times = arrivals(60.0, 3_000, 20.0);
+        assert!(new_rule_admits(&times, 60) * 100 >= times.len() * 99);
+        // A 60 Hz capture whose pictures are up to 6 ms early or late, shared at 60 fps.
+        let times = arrivals(60.0, 6_000, 20.0);
+        let (old, new) = (old_rule_admits(&times, 60), new_rule_admits(&times, 60));
+        eprintln!("60 Hz +-6 ms of {}: old {old}, new {new}", times.len());
+        assert!(old * 100 < times.len() * 97, "the old rule kept {old} of {}", times.len());
+        assert!(new * 100 >= times.len() * 99, "{new} of {}", times.len());
+        // 30 fps from a 30 Hz capture with 12 ms of jitter.
+        let times = arrivals(30.0, 12_000, 20.0);
+        let (old, new) = (old_rule_admits(&times, 30), new_rule_admits(&times, 30));
+        eprintln!("30 Hz +-12 ms of {}: old {old}, new {new}", times.len());
+        assert!(old * 100 < times.len() * 96, "the old rule kept {old} of {}", times.len());
+        assert!(new * 100 >= times.len() * 99, "{new} of {}", times.len());
+    }
+
+    #[test]
+    fn pacer_never_exceeds_the_chosen_rate() {
+        for (hz, fps) in [(144.0, 60), (120.0, 60), (75.0, 60), (60.0, 30), (144.0, 30), (240.0, 60)] {
+            for jitter in [0, 1_500] {
+                let times = arrivals(hz, jitter, 20.0);
+                let admitted = new_rule_admits(&times, fps);
+                let seconds = 20.0;
+                let rate = admitted as f64 / seconds;
+                eprintln!("{hz} Hz +-{jitter} us -> {fps} fps: {rate:.2}");
+                assert!(rate <= f64::from(fps) * 1.01 + 0.5, "{hz} -> {fps}: {rate}");
+                assert!(rate >= f64::from(fps) * 0.95, "{hz} -> {fps}: {rate}");
+            }
+        }
+    }
+
+    #[test]
+    fn pacer_restarts_after_a_stall_instead_of_bursting() {
+        let base = Instant::now();
+        let mut pacer = Pacer::for_fps(60, base);
+        assert!(pacer.admit(base));
+        // The encoder stalls for a second; pictures then arrive every millisecond.
+        let resume = base + Duration::from_secs(1);
+        let admitted = (0..30).filter(|ms| pacer.admit(resume + Duration::from_millis(*ms))).count();
+        assert!(admitted <= 3, "{admitted} pictures in 30 ms");
+    }
+
+    #[test]
+    fn stamps_are_even_and_always_increase() {
+        let base = Instant::now();
+        let fps = 60;
+        let interval = 1e6 / f64::from(fps);
+        // Pictures that left the pacer, each with the encoder's variable delay on top.
+        let times = arrivals(60.0, 3_000, 20.0);
+        let mut stamper = Stamper::new(fps);
+        let mut pacer = Pacer::for_fps(fps, base);
+        let (mut stamps, mut raw) = (Vec::new(), Vec::new());
+        for at in times {
+            let now = base + at;
+            if pacer.admit(now) {
+                stamps.push(stamper.stamp(now));
+                raw.push(now);
+            }
+        }
+        let spread = |points: &[Instant]| {
+            points.windows(2).map(|pair| ((pair[1] - pair[0]).as_micros() as f64 - interval).abs()).fold(0.0_f64, f64::max)
+        };
+        assert!(stamps.windows(2).all(|pair| pair[1] > pair[0]), "stamps must increase");
+        let (stamped, arrived) = (spread(&stamps), spread(&raw));
+        eprintln!("worst deviation from {interval:.0} us: arrivals {arrived:.0}, stamps {stamped:.0}");
+        assert!(stamped < arrived / 2.0, "stamps {stamped} vs arrivals {arrived}");
+        // Over the whole run the stamps still track the clock.
+        let drift = (stamps[stamps.len() - 1] - raw[raw.len() - 1]).as_secs_f64().abs();
+        assert!(drift < 0.01, "{drift} s of drift");
+    }
+
+    #[test]
+    fn stamps_follow_a_source_that_is_not_exactly_on_rate() {
+        let base = Instant::now();
+        let mut stamper = Stamper::new(60);
+        // 59.94 fps for 30 s.
+        let mut last = base;
+        for k in 0..1800u64 {
+            last = base + Duration::from_secs_f64(k as f64 / 59.94);
+            stamper.stamp(last);
+        }
+        let end = stamper.last.unwrap();
+        let drift = if end > last { end - last } else { last - end };
+        assert!(drift < Duration::from_millis(20), "{drift:?}");
+    }
+
+    #[test]
+    fn stamps_jump_to_real_time_after_a_stall() {
+        let base = Instant::now();
+        let mut stamper = Stamper::new(30);
+        for k in 0..10 {
+            stamper.stamp(base + Duration::from_millis(k * 33));
+        }
+        let after = base + Duration::from_secs(5);
+        assert_eq!(stamper.stamp(after), after);
     }
 
     /// Enumeration only (no capture): names are bounded and IDs round-trip.
